@@ -113,16 +113,42 @@ async def pingu_reply(message, has_hoster_role):
 
     try:
         client = Groq(api_key=config.GROQ_API_KEY)
-        response = await asyncio.to_thread(
-            lambda: client.chat.completions.create(
+
+        def _call():
+            # gpt-oss is a reasoning model: max_tokens covers its hidden
+            # thinking AND the visible answer. At 200 it could burn the
+            # whole budget thinking and return an empty answer, so keep
+            # reasoning low and leave plenty of headroom. The 500-char
+            # cap below is what actually keeps replies short.
+            return client.chat.completions.create(
                 model="openai/gpt-oss-120b",
                 messages=messages,
-                max_tokens=200,
+                max_tokens=1000,
+                reasoning_effort="low",
             ).choices[0].message.content
-        )
+
+        response = await asyncio.to_thread(_call)
+        response = (response or "").strip()
+
+        if not response:
+            # Empty answer (model ran out of budget, or filtered) --
+            # Discord rejects empty replies (error 50006), so say
+            # something instead, and don't make them wait out the cooldown.
+            log.warning("Pingu Groq returned an empty response")
+            _pingu_cooldowns.pop(message.author.id, None)
+            await message.reply("my brain blanked, ask me again", mention_author=False)
+            return
 
         if len(response) > 500:
-            response = response[:497] + "..."
+            # Cut back to the last complete sentence within the limit
+            # rather than mid-word; only fall back to a hard cut if there
+            # is no sentence end in the first 200 characters.
+            cut = response[:500]
+            end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "),
+                      cut.rfind(".\n"), cut.rfind("!\n"), cut.rfind("?\n"))
+            if cut[-1] in ".!?":
+                end = len(cut) - 1
+            response = cut[:end + 1] if end >= 200 else cut[:497].rstrip() + "..."
 
         response = response.replace("@everyone", "@\u200beveryone").replace("@here", "@\u200bhere")
 
@@ -133,7 +159,7 @@ async def pingu_reply(message, has_hoster_role):
         _pingu_request_count += 1
         await message.reply(response, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
     except Exception as e:
-        log.warning(f"Pingu Groq error: {e}")
+        log.warning(f"Pingu Groq error: {type(e).__name__}: {e}")
         await message.reply("can't talk rn, don't be clingy", mention_author=False)
 
 
