@@ -275,9 +275,15 @@ def build_archive_message(match, signups, matched_logs=None):
         division = match["division"] or "Any"
         map_name = match["map_name"] or "\u2014"
         hoster   = f"<@{match['created_by']}>"
+        # Everyone who signed up and was still in at the end, in the order
+        # they joined (get_signups_for_match already sorts accepted by
+        # accepted_at). All on one row, as mentions.
+        players = [f"<@{s['user_id']}>" for s in signups if s["status"] == "accepted"]
+        players_str = " ".join(players) if players else "\u2014"
         return with_logs(
             f"**{mode_str}** | {division} | {ts_str}\n"
-            f"Maps: {map_name} | Hoster: {hoster}"
+            f"Maps: {map_name} | Hoster: {hoster}\n"
+            f"Players ({len(players)}): {players_str}"
         )
 
     if match["type"] in ("opug", "6s_opug"):
