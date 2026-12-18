@@ -23,7 +23,14 @@ log = logging.getLogger("log_service")
 
 LOGSTF_API_BASE = "https://logs.tf/api/v1"
 MATCH_WINDOW_SECONDS = 4 * 60 * 60   # generous — covers multi-map mixes and late conclude
-OVERLAP_THRESHOLD = 0.6              # fraction of roster that must appear in a log
+# A log belongs to a match when enough of the match's MAIN players (subs
+# ignored) appear in it. "Enough" is dynamic: up to BUFFER_MAX players may
+# be missing, shrinking for small groups (see _allowed_missing). With 18
+# countable players that's 14/18 = hit, 13/18 = no hit; 17 countable ->
+# 13/17 hits, etc. Players with no linked SteamID are dropped from BOTH
+# sides of the fraction, not counted as misses.
+BUFFER_MAX = 4
+MIN_COUNTABLE_PLAYERS = 9            # fewer linked main players than this = too little evidence to attach anything
 REQUEST_TIMEOUT = 8
 
 
@@ -51,6 +58,43 @@ def _to_steamid64(raw) -> str | None:
     return None
 
 
+def _allowed_missing(countable: int) -> int:
+    """Players allowed to be absent from the log: 4 normally, fewer for
+    small groups so a handful of coincidental matches can't pass
+    (12 countable -> 3, 9 countable -> 2)."""
+    return min(BUFFER_MAX, countable // 4)
+
+
+def _main_roster_user_ids(match, accepted) -> list:
+    """
+    Discord user IDs of the match's MAIN players -- subs excluded.
+      oPUG / 6s oPUG: the first 2 accepted per class (both teams).
+      mix / 6s mix:   the first accepted per class (mix team), plus any
+                      @mentioned users in the host team's roster text
+                      (plain-text names can't be resolved and are skipped).
+      fresh pug:      the first 18 (12 for 6s) accepted, in join order.
+    `accepted` must already be in acceptance order.
+    """
+    mtype = match["type"]
+    ids = []
+
+    if mtype in ("fresh_pug", "6s_fresh_pug"):
+        cap = 12 if mtype == "6s_fresh_pug" else 18
+        ids = [r["user_id"] for r in accepted][:cap]
+    else:
+        per_class_cap = 2 if mtype in ("opug", "6s_opug") else 1
+        taken = {}
+        for r in accepted:
+            cls = r["class_name"]
+            if taken.get(cls, 0) < per_class_cap:
+                taken[cls] = taken.get(cls, 0) + 1
+                ids.append(r["user_id"])
+        if mtype in ("mix", "6s_mix") and match["host_roster"]:
+            ids += [int(m) for m in re.findall(r"<@!?(\d+)>", match["host_roster"])]
+
+    return list(dict.fromkeys(ids))   # de-dupe, keep order
+
+
 async def find_and_attach_logs(match, session: aiohttp.ClientSession = None) -> list[dict]:
     """
     Looks up candidate logs for `match` (a db row from db.matches), scores
@@ -65,15 +109,24 @@ async def find_and_attach_logs(match, session: aiohttp.ClientSession = None) -> 
         close_session = True
 
     try:
-        roster = await signups_db.get_accepted_signups(match["id"])
-        steamids = await players_db.get_steamids_for_users([r["user_id"] for r in roster])
-        if not steamids:
-            log.info(f"log_service: no linked steamids for match #{match['id']}, skipping")
+        accepted = await signups_db.get_accepted_signups(match["id"])
+        main_ids = _main_roster_user_ids(match, accepted)
+        steamids = await players_db.get_steamids_for_users(main_ids)
+        countable = len(steamids)
+        log.info(
+            f"log_service: match #{match['id']}: {len(main_ids)} main players, "
+            f"{countable} with a linked SteamID"
+        )
+        if countable < MIN_COUNTABLE_PLAYERS:
+            log.info(
+                f"log_service: only {countable} countable players for match "
+                f"#{match['id']} (need {MIN_COUNTABLE_PLAYERS}), skipping"
+            )
             return []
+        needed = countable - _allowed_missing(countable)
 
         window_start = match["timestamp"]
         window_end = window_start + MATCH_WINDOW_SECONDS
-        roster_size = len(roster)
 
         candidate_dates = {}   # log_id -> date from the search results (may be None)
         # Search from a handful of players, not the whole roster — cheaper,
@@ -112,8 +165,8 @@ async def find_and_attach_logs(match, session: aiohttp.ClientSession = None) -> 
                 continue
 
             overlap = _roster_overlap(details["players"], {_to_steamid64(v) for v in steamids.values()} - {None})
-            confidence = overlap / roster_size if roster_size else 0
-            if confidence < OVERLAP_THRESHOLD:
+            confidence = overlap / countable
+            if overlap < needed:
                 if overlap == 0:
                     log.info(
                         f"log_service: zero overlap sample -- log keys "
@@ -121,8 +174,8 @@ async def find_and_attach_logs(match, session: aiohttp.ClientSession = None) -> 
                         f"{sorted(str(v) for v in steamids.values())[:3]}"
                     )
                 log.info(
-                    f"log_service: log {log_id} overlap {confidence:.2f} "
-                    f"(threshold {OVERLAP_THRESHOLD}) below bar for match #{match['id']}"
+                    f"log_service: log {log_id} matched {overlap}/{countable} "
+                    f"(need {needed}) -- below bar for match #{match['id']}"
                 )
                 continue
 

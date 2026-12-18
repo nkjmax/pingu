@@ -304,6 +304,12 @@ def is_fresh_pug_owner(interaction, match):
     return match["type"] in ("fresh_pug", "6s_fresh_pug") and match["created_by"] == interaction.user.id
 
 
+def is_match_captain(interaction, match):
+    """A mix-request match's captain can /connect-string THEIR OWN match
+    only -- not /edit, /ping or anything else, and never any other match."""
+    return bool(match["captain_id"]) and match["captain_id"] == interaction.user.id
+
+
 async def post_to_ongoing(bot, match_id, channel_id):
     ongoing_channel = bot.get_channel(bot.ongoing_channel)
     if not ongoing_channel:
@@ -1802,9 +1808,10 @@ class ScheduleCog(commands.Cog):
                 "\u274c No active match in this channel.", ephemeral=True
             )
             return
-        if not is_hoster(interaction) and not is_fresh_pug_owner(interaction, match):
+        if (not is_hoster(interaction) and not is_fresh_pug_owner(interaction, match)
+                and not is_match_captain(interaction, match)):
             await interaction.response.send_message(
-                "\u274c You need the hoster role to use this command.", ephemeral=True
+                "\u274c You need to be a hoster or this match's captain to use this command.", ephemeral=True
             )
             return
         await interaction.response.send_modal(ConnectModal(match["id"]))
